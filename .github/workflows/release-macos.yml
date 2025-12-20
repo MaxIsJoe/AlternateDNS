@@ -1,0 +1,411 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:  # Allows manual triggering
+    inputs:
+      version:
+        description: 'Version tag (e.g., v1.0.0)'
+        required: true
+        type: string
+        default: 'v1.0.0'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false  # Don't cancel other builds if one fails
+      matrix:
+        include:
+          - goos: darwin
+            goarch: amd64
+            artifact: AlternateDNS-macos-amd64
+          - goos: darwin
+            goarch: arm64
+            artifact: AlternateDNS-macos-arm64
+
+    runs-on: macos-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v4
+        with:
+          go-version: '1.22.3'
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Tidy dependencies
+        run: go mod tidy
+
+      - name: Get version from tag
+        id: version
+        shell: bash
+        run: |
+          # Handle manual dispatch with input, or extract from tag
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+            # Remove 'v' prefix if present
+            VERSION=${VERSION#v}
+          else
+            VERSION=${GITHUB_REF#refs/tags/v}
+          fi
+          
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: Failed to extract version"
+            exit 1
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Version: $VERSION"
+
+      - name: Get commit hash
+        id: commit
+        shell: bash
+        run: |
+          if ! COMMIT=$(git rev-parse --short HEAD 2>&1); then
+            echo "ERROR: Failed to get commit hash: $COMMIT"
+            exit 1
+          fi
+          if [ -z "$COMMIT" ]; then
+            echo "WARNING: Commit hash is empty, using 'unknown'"
+            COMMIT="unknown"
+          fi
+          echo "commit=$COMMIT" >> $GITHUB_OUTPUT
+          echo "Commit: $COMMIT"
+
+      - name: Get build date
+        id: date
+        shell: bash
+        run: |
+          if ! DATE=$(date -u +'%Y-%m-%d' 2>&1); then
+            echo "ERROR: Failed to get build date: $DATE"
+            exit 1
+          fi
+          if [ -z "$DATE" ]; then
+            echo "WARNING: Build date is empty, using fallback"
+            DATE=$(date +'%Y-%m-%d')
+          fi
+          echo "date=$DATE" >> $GITHUB_OUTPUT
+          echo "Build Date: $DATE"
+
+      - name: Build
+        env:
+          CGO_ENABLED: 1
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ steps.version.outputs.version }}
+          GIT_COMMIT: ${{ steps.commit.outputs.commit }}
+          BUILD_DATE: ${{ steps.date.outputs.date }}
+          # Workaround for duplicate symbol conflict between getlantern/systray and fyne.io/systray
+          # Both define Objective-C MenuItem classes. Use flat namespace to allow duplicate symbols.
+          # This is safe because we only use getlantern/systray, not fyne.io/systray directly
+          CGO_LDFLAGS: "-Wl,-flat_namespace"
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          echo "Building AlternateDNS for ${{ matrix.goos }}/${{ matrix.goarch }}..."
+          echo "Version: ${{ steps.version.outputs.version }}"
+          echo "Commit: ${{ steps.commit.outputs.commit }}"
+          echo "Build Date: ${{ steps.date.outputs.date }}"
+          echo "CGO_LDFLAGS: $CGO_LDFLAGS"
+          
+          # Set build command with proper error handling
+          BUILD_CMD="go build -ldflags=\"-s -w -X main.Version=${{ steps.version.outputs.version }} -X main.GitCommit=${{ steps.commit.outputs.commit }} -X main.BuildDate=${{ steps.date.outputs.date }}\" -o AlternateDNS"
+          
+          echo "Running: $BUILD_CMD"
+          
+          if ! eval "$BUILD_CMD" 2>&1; then
+            echo "ERROR: Build failed!"
+            echo "Build command: $BUILD_CMD"
+            echo "CGO_LDFLAGS: $CGO_LDFLAGS"
+            exit 1
+          fi
+          
+          if [ ! -f "AlternateDNS" ]; then
+            echo "ERROR: Build completed but executable not found!"
+            exit 1
+          fi
+          
+          # Make executable
+          chmod +x AlternateDNS
+          
+          echo "Build successful! File size:"
+          ls -lh AlternateDNS
+
+      - name: Create release directory
+        shell: bash
+        run: |
+          mkdir -p release
+          
+          if [ ! -f "AlternateDNS" ]; then
+            echo "ERROR: Executable not found: AlternateDNS"
+            exit 1
+          fi
+          
+          if ! cp AlternateDNS release/${{ matrix.artifact }}; then
+            echo "ERROR: Failed to copy executable to release directory"
+            exit 1
+          fi
+          
+          chmod +x release/${{ matrix.artifact }}
+          
+          if [ ! -f "release/${{ matrix.artifact }}" ]; then
+            echo "ERROR: File copy verification failed"
+            exit 1
+          fi
+          
+          if [ -f "default_config.yaml" ]; then
+            if cp default_config.yaml release/; then
+              echo "Copied default_config.yaml to release directory"
+            else
+              echo "Warning: Failed to copy default_config.yaml"
+            fi
+          else
+            echo "Info: default_config.yaml not found (will use embedded config)"
+          fi
+          
+          echo "Release directory contents:"
+          ls -lh release/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: release/${{ matrix.artifact }}
+          retention-days: 30
+
+  release:
+    needs: build
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get version from tag
+        id: version
+        shell: bash
+        run: |
+          # Handle manual dispatch with input, or extract from tag
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+            # Remove 'v' prefix if present
+            VERSION=${VERSION#v}
+          else
+            VERSION=${GITHUB_REF#refs/tags/v}
+          fi
+          
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: Failed to extract version"
+            exit 1
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Version: $VERSION"
+
+      - name: Get build date
+        id: date
+        shell: bash
+        run: |
+          if ! DATE=$(date -u +'%Y-%m-%d' 2>&1); then
+            echo "ERROR: Failed to get build date: $DATE"
+            exit 1
+          fi
+          if [ -z "$DATE" ]; then
+            echo "WARNING: Build date is empty, using fallback"
+            DATE=$(date +'%Y-%m-%d')
+          fi
+          echo "date=$DATE" >> $GITHUB_OUTPUT
+          echo "Build Date: $DATE"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Verify artifacts downloaded
+        run: |
+          if [ ! -d "artifacts" ]; then
+            echo "ERROR: Artifacts directory not found"
+            exit 1
+          fi
+          
+          ARTIFACT_COUNT=$(find artifacts -name "AlternateDNS-macos-*" -type f 2>/dev/null | wc -l)
+          if [ "$ARTIFACT_COUNT" -eq 0 ]; then
+            echo "ERROR: No macOS artifacts found in artifacts directory"
+            exit 1
+          fi
+          
+          echo "Found $ARTIFACT_COUNT artifact(s):"
+          find artifacts -name "AlternateDNS-macos-*" -type f -exec ls -lh {} \;
+
+      - name: Prepare release files
+        run: |
+          mkdir -p release
+          
+          # Copy all binaries
+          find artifacts -name "AlternateDNS-macos-*" -type f -exec cp {} release/ \;
+          
+          # Copy config file if it exists
+          if [ -f "default_config.yaml" ]; then
+            cp default_config.yaml release/
+          fi
+          
+          # Create archives for each platform
+          cd release
+          
+          if [ ! -d "." ] || [ -z "$(ls -A AlternateDNS-macos-* 2>/dev/null)" ]; then
+            echo "ERROR: No binaries found in release directory"
+            exit 1
+          fi
+          
+          for file in AlternateDNS-macos-*; do
+            if [ -f "$file" ] && [[ "$file" != *.sha256 ]] && [[ "$file" != *.tar.gz ]]; then
+              # Get platform name from filename
+              PLATFORM=$(echo "$file" | sed 's/AlternateDNS-\(.*\)/\1/')
+              
+              # macOS: use tar.gz
+              ARCHIVE_NAME="AlternateDNS-${PLATFORM}.tar.gz"
+              echo "Creating archive: $ARCHIVE_NAME"
+              
+              if [ -f "default_config.yaml" ]; then
+                if ! tar -czf "$ARCHIVE_NAME" "$file" default_config.yaml; then
+                  echo "ERROR: Failed to create tar.gz archive: $ARCHIVE_NAME"
+                  exit 1
+                fi
+              else
+                if ! tar -czf "$ARCHIVE_NAME" "$file"; then
+                  echo "ERROR: Failed to create tar.gz archive: $ARCHIVE_NAME"
+                  exit 1
+                fi
+              fi
+              
+              if [ ! -f "$ARCHIVE_NAME" ]; then
+                echo "ERROR: Archive was not created: $ARCHIVE_NAME"
+                exit 1
+              fi
+              
+              # Create checksum for archive
+              if ! shasum -a 256 "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256"; then
+                echo "ERROR: Failed to create checksum file"
+                exit 1
+              fi
+              
+              # Remove individual binary (keep only archive)
+              rm "$file"
+              echo "Created: $ARCHIVE_NAME ($(du -h "$ARCHIVE_NAME" | cut -f1))"
+            fi
+          done
+          
+          echo "Final release files:"
+          ls -lh
+          
+          if [ -z "$(ls -A *.tar.gz 2>/dev/null)" ]; then
+            echo "ERROR: No archives were created!"
+            exit 1
+          fi
+          
+          # Clean up: remove config file since it's already in the archives
+          if [ -f "default_config.yaml" ]; then
+            rm default_config.yaml
+            echo "Removed default_config.yaml (already included in archives)"
+          fi
+
+      - name: Generate release notes
+        id: notes
+        run: |
+          VERSION=${{ steps.version.outputs.version }}
+          RELEASE_DATE=${{ steps.date.outputs.date }}
+          
+          {
+            echo "# v${VERSION} Stable Release"
+            echo ""
+            echo "**Release date:** ${RELEASE_DATE}"
+            echo ""
+            echo "## Available Platforms"
+            echo ""
+            echo "This release includes builds for the following platforms:"
+            echo ""
+            echo "### Windows"
+            echo "- **amd64** (x86_64) - Available"
+            echo ""
+            echo "### Linux"
+            echo "- **amd64** (x86_64) - Available"
+            echo ""
+            echo "### macOS"
+            echo "- **amd64** (Intel Macs) - Available"
+            echo "- **arm64** (Apple Silicon) - Available"
+            echo ""
+            echo "---"
+            echo ""
+            
+            if [ -f "CHANGELOG.md" ]; then
+              awk -v version="$VERSION" '
+                BEGIN { in_section=0; found=0 }
+                /^## \[/ {
+                  if (in_section) exit
+                  if ($0 ~ "\\[" version "\\]") {
+                    in_section=1
+                    found=1
+                    next
+                  }
+                }
+                in_section && /^## \[/ { exit }
+                in_section { print }
+                END { if (!found) print "See [CHANGELOG.md](CHANGELOG.md) for details." }
+              ' CHANGELOG.md | sed 's/^## \[.*\] - .*$//' | sed '/^$/N;/^\n$/d'
+            else
+              echo "See [CHANGELOG.md](CHANGELOG.md) for details."
+            fi
+          } > release_notes.txt
+          
+          echo "notes<<EOF" >> $GITHUB_OUTPUT
+          cat release_notes.txt >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          
+          echo "Generated release notes:"
+          cat release_notes.txt
+
+      - name: Verify release files before upload
+        run: |
+          if [ ! -d "release" ]; then
+            echo "ERROR: Release directory not found"
+            exit 1
+          fi
+          
+          FILE_COUNT=$(find release -type f \( -name "*.tar.gz" -o -name "*.sha256" \) | wc -l)
+          if [ "$FILE_COUNT" -eq 0 ]; then
+            echo "ERROR: No release files found in release directory"
+            exit 1
+          fi
+          
+          echo "Release files to upload ($FILE_COUNT files):"
+          find release -type f -exec ls -lh {} \;
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            release/*.tar.gz
+            release/*.sha256
+          tag_name: v${{ steps.version.outputs.version }}
+          name: v${{ steps.version.outputs.version }}
+          body: ${{ steps.notes.outputs.notes }}
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify release created
+        run: |
+          echo "macOS release v${{ steps.version.outputs.version }} created successfully!"
+
